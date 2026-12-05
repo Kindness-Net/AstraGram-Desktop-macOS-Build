@@ -206,6 +206,8 @@ jobs:
 
       - name: Free up disk space.
         id: trim-dependencies
+        # 完整命中时，恢复的是保存前已裁剪的依赖。
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries
