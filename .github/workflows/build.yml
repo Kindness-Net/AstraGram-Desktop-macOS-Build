@@ -374,6 +374,7 @@ jobs:
             -G "Ninja Multi-Config" \
             -D CMAKE_CONFIGURATION_TYPES=Release \
             -D CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_arch }} \
+            -D DESKTOP_APP_MAC_ARCH=${{ matrix.cmake_arch }} \
             -D CMAKE_AUTOMOC_COMPILER_PREDEFINES=OFF \
             -D "CMAKE_C_COMPILER_LAUNCHER=$ccache_bin" \
             -D "CMAKE_CXX_COMPILER_LAUNCHER=$ccache_bin" \
