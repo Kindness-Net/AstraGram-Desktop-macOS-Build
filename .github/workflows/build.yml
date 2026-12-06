@@ -260,6 +260,7 @@ jobs:
             -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
+            -D ASTRAGRAM_BUILD_PACKER=ON \
             -D AYUGRAM_BUILD_PACKER=ON
 
           cmake --build ../out --config Release --parallel
