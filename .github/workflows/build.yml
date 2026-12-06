@@ -35,7 +35,8 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
+  # 同分支同架构的缓存更新需要删除旧条目，并托管冷依赖 Release。
   actions: write
 
 concurrency:
@@ -61,8 +62,17 @@ jobs:
     env:
       REPO_NAME: 'AyuGramDesktop-Plus'
       PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
-      MAC_LIBRARIES_CACHE_VERSION: 'v4'
-      CCACHE_MAXSIZE: 4G
+      DEPS_RELEASE_PREFIX: deps-macos-${{ matrix.arch }}-v5-
+      LEGACY_LIBS_PREFIX: macOS-libs-v4-${{ matrix.arch }}-
+      LEGACY_CCACHE_PREFIX: macOS-ccache-v1-${{ matrix.arch }}-
+      SUBMODULES_PREFIX: macos-submodules-v1-
+      RUST_CACHE_PREFIX: macos-twidget-rust-${{ matrix.arch }}-v1-
+      CCACHE_KEY_PREFIX: macos-ccache-v2-${{ matrix.arch }}-
+      # 冷依赖已迁至公开 Release，10 GB Actions Cache 全部留给纯净应用热缓存（无依赖 .o 污染）。
+      CCACHE_MAXSIZE: 4.2G
+      CCACHE_COMPRESSLEVEL: '5'
+      CCACHE_LIMIT_MULTIPLE: '0.90'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       CCACHE_DIR: ${{ github.workspace }}/.ayugram-ccache
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -75,10 +85,76 @@ jobs:
         with:
           repository: Kindness-Net/AstraGram-Desktop
           ref: ${{ inputs.source_sha }}
-          submodules: recursive
+          submodules: false
           fetch-depth: 1
           path: ${{ env.REPO_NAME }}
           persist-credentials: false
+
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Compute source fingerprints.
+        id: fingerprints
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/submodules_cache.py fingerprints \
+            --repo "$REPO_NAME" \
+            --rust-extra "macos-${{ matrix.cmake_arch }}" \
+            --paths-file "$RUNNER_TEMP/submodule-paths.txt"
+
+      - name: Restore submodules cache.
+        id: cache-submodules
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/submodules-cache
+          key: ${{ env.SUBMODULES_PREFIX }}${{ steps.fingerprints.outputs.submodules_hash }}
+
+      - name: First set up.
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+          formulae=()
+          command -v ninja >/dev/null || formulae+=(ninja)
+          command -v ccache >/dev/null || formulae+=(ccache)
+          command -v zstd >/dev/null || formulae+=(zstd)
+          command -v pkg-config >/dev/null || formulae+=(pkg-config)
+          if ((${#formulae[@]})); then
+            brew install "${formulae[@]}"
+          fi
+
+          # Spotlight 索引会拖慢磁盘读写，先关闭。
+          sudo mdutil -a -i off
+
+          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
+          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
+          mkdir -p "$CCACHE_DIR"
+
+      - name: Populate submodules.
+        id: populate-submodules
+        run: |
+          set -euo pipefail
+          archive=".builder-ci/submodules-cache/submodules.tar.zst"
+          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
+            echo "Restoring submodules from cache..."
+            zstd -dc "$archive" | tar -xf - -C "$REPO_NAME"
+            rm -f "$archive"
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloning submodules in parallel..."
+            git -C "$REPO_NAME" submodule update --init --recursive --depth 1 --jobs 8
+            mkdir -p .builder-ci/submodules-cache
+            tar --exclude='.git' -cf - -C "$REPO_NAME" -T "$RUNNER_TEMP/submodule-paths.txt" \
+              | zstd -T0 -3 -f -o "$archive"
+            echo "source=clone" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate source request.
         if: ${{ !inputs.build_only }}
@@ -121,18 +197,66 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(awk '$1 == "AppVersionStrSmall" { print $2 }' Telegram/build/version)" = "$VERSION"
           test "$(awk '$1 == "AppUpdateVersion" { print $2 }' Telegram/build/version)" = "$APP_UPDATE_VERSION"
-          status=$(gh api "repos/Kindness-Kismet/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
+          status=$(gh api "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
           case "$status" in
             identical|ahead) ;;
             *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
           esac
 
-      - name: First set up.
-        timeout-minutes: 15
+      - name: Determine libraries fingerprint.
+        id: libs-keys
+        env:
+          INPUT_HASH: ${{ hashFiles(format('{0}/{1}', env.REPO_NAME, env.PREPARE_PATH), format('{0}/Telegram/build/qt_version.py', env.REPO_NAME), format('{0}/Telegram/build/prepare/patches/*.patch', env.REPO_NAME), format('{0}/.github/scripts/trim_macos_libraries.sh', env.REPO_NAME)) }}
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcode_short="${XCODE_CACHE_KEY:0:12}"
+          echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
+          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${INPUT_HASH:0:16}" >> "$GITHUB_OUTPUT"
 
+      - name: Download libraries from GitHub Releases.
+        id: release-libs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --fallback-prefix "${{ steps.libs-keys.outputs.fallback_prefix }}" \
+            --output-dir "$RUNNER_TEMP/deps-release"
+
+      - name: Unpack Release libraries.
+        id: unpack-release-libs
+        if: steps.release-libs.outputs.hit != 'miss'
+        run: |
+          set -euo pipefail
+          if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
+            --input-dir "$RUNNER_TEMP/deps-release" \
+            | zstd -dc | tar -xf -; then
+            test -d Libraries
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not unpack Release libraries; falling back."
+            rm -rf Libraries ThirdParty
+          fi
+          rm -rf "$RUNNER_TEMP/deps-release"
+
+      # 首次迁移：若 Release 尚未建立，回退读取旧 Actions Cache 避免从零重编。
+      - name: Restore legacy libraries cache.
+        id: cache-libs-legacy
+        if: steps.unpack-release-libs.outputs.restored != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: Libraries
+          key: ${{ env.LEGACY_LIBS_PREFIX }}${{ env.XCODE_CACHE_KEY }}-migration
+          restore-keys: |
+            ${{ env.LEGACY_LIBS_PREFIX }}${{ env.XCODE_CACHE_KEY }}-
+            ${{ env.LEGACY_LIBS_PREFIX }}
+
+      - name: Install dependency build tools.
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
           formulae=()
           if ! command -v automake >/dev/null || ! command -v autoreconf >/dev/null; then
             formulae+=(automake)
@@ -140,130 +264,221 @@ jobs:
           command -v glibtoolize >/dev/null || formulae+=(libtool)
           command -v meson >/dev/null || formulae+=(meson)
           command -v nasm >/dev/null || formulae+=(nasm)
-          command -v ninja >/dev/null || formulae+=(ninja)
-          command -v pkg-config >/dev/null || formulae+=(pkg-config)
+          command -v wget >/dev/null || formulae+=(wget)
           if ((${#formulae[@]})); then
             brew install "${formulae[@]}"
           fi
-          command -v ccache >/dev/null || brew install ccache
 
-          # Spotlight indexing only slows the dependency build down.
-          sudo mdutil -a -i off
+      # 依赖编译故意不经 ccache，彻底杜绝 16,000+ 依赖 .o 污染应用热缓存。
+      - name: Build dependencies.
+        id: build-dependencies
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          ./$REPO_NAME/Telegram/build/prepare/mac.sh silent
 
-          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
-          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
-          mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/ccache-bin"
-          # Xcode 构建环境的 PATH 不含 Homebrew 前缀，wrapper 必须用绝对路径。
-          ccache_bin=$(command -v ccache)
-          for compiler in clang clang++ cc c++ gcc g++; do
-            printf '%s\n' '#!/bin/sh' \
-              "exec $ccache_bin /usr/bin/$compiler \"\$@\"" \
-              > "$RUNNER_TEMP/ccache-bin/$compiler"
-            chmod +x "$RUNNER_TEMP/ccache-bin/$compiler"
-          done
+      - name: Trim and publish libraries Release.
+        id: publish-libs
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries "${{ matrix.cmake_arch }}"
+          archive="$RUNNER_TEMP/macos-deps-${{ matrix.arch }}.tar.zst"
+          bundle_dirs=(Libraries)
+          if [ -d ThirdParty ]; then
+            bundle_dirs+=(ThirdParty)
+          fi
+          tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
+          size=$(stat -f %z "$archive")
+          echo "Slimmed macOS ${{ matrix.arch }} dependency archive: ${size} bytes"
+          python3 .builder-ci/.github/scripts/release_deps.py upload \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --prefix "${{ env.DEPS_RELEASE_PREFIX }}" \
+            --input-file "$archive" \
+            --keep 2
+          rm -f "$archive"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
-      - name: Check out cache maintenance scripts.
-        uses: actions/checkout@v7
+      # Release 依赖就位后立即清理当前架构的旧 Actions Cache 依赖。
+      - name: Retire legacy libraries cache.
+        if: steps.release-libs.outputs.hit == 'exact' || steps.publish-libs.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --retire-only \
+            --retire-prefix "$LEGACY_LIBS_PREFIX"
+
+      - name: Prepare submodules cache update.
+        id: prepare-submodules
+        if: steps.populate-submodules.outputs.source == 'clone'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.SUBMODULES_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-submodules.outputs.cache-primary-key }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix macOS-libs-v4- \
+            --protect-prefix macos-ccache-v2- \
+            --protect-prefix macos-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/submodules-cache
+
+      - name: Save submodules cache.
+        if: steps.prepare-submodules.outputs.save == 'true'
+        uses: actions/cache/save@v6
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .builder-ci
-          sparse-checkout: .github/scripts
-          persist-credentials: false
+          path: .builder-ci/submodules-cache
+          key: ${{ steps.cache-submodules.outputs.cache-primary-key }}
 
-      - name: Restore libraries cache.
-        id: cache-libs
+      - name: Clean submodules archive.
+        if: always()
+        run: rm -rf .builder-ci/submodules-cache
+
+      - name: Restore prebuilt Rust widget helper.
+        id: cache-rust
         uses: actions/cache/restore@v6
         with:
-          path: |
-            Libraries
-          key: ${{ runner.OS }}-libs-${{ env.MAC_LIBRARIES_CACHE_VERSION }}-${{ matrix.arch }}-${{ env.XCODE_CACHE_KEY }}-${{ hashFiles(format('{0}/{1}', env.REPO_NAME, env.PREPARE_PATH), format('{0}/Telegram/build/qt_version.py', env.REPO_NAME), format('{0}/Telegram/build/prepare/patches/*.patch', env.REPO_NAME), format('{0}/.github/scripts/trim_macos_libraries.sh', env.REPO_NAME)) }}
-          restore-keys: |
-            ${{ runner.OS }}-libs-${{ env.MAC_LIBRARIES_CACHE_VERSION }}-${{ matrix.arch }}-${{ env.XCODE_CACHE_KEY }}-
-            ${{ runner.OS }}-libs-v3-universal-${{ env.XCODE_CACHE_KEY }}-
+          path: .builder-ci/rust-cache
+          key: ${{ env.RUST_CACHE_PREFIX }}${{ steps.fingerprints.outputs.rust_hash }}
 
       - name: Restore ccache.
         id: cache-ccache
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.OS }}-ccache-v1-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ runner.OS }}-ccache-v1-${{ matrix.arch }}-
-
-      - name: Build dependencies.
-        id: build-dependencies
-        run: |
-          set -euo pipefail
-          ccache --zero-stats
-          # 正式版不传 skip-release，依赖按 Release 配置编译
-          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
-          export CCACHE_SLOPPINESS=pch_defines,time_macros
-          ./$REPO_NAME/Telegram/build/prepare/mac.sh silent
-
-      - name: Show dependency ccache stats.
-        if: always() && steps.build-dependencies.outcome != 'skipped'
-        run: ccache --show-stats --verbose || true
-
-      - name: Free up disk space.
-        id: trim-dependencies
-        # 完整命中时，恢复的是保存前已裁剪的依赖。
-        if: steps.cache-libs.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries
-
-      # 裁剪完成后先清理本架构旧缓存，再保存依赖。
-      - name: Prepare libraries cache update.
-        id: prepare-libs
-        if: steps.build-dependencies.outcome == 'success' && steps.trim-dependencies.outcome == 'success'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ${{ runner.OS }}-libs-${{ env.MAC_LIBRARIES_CACHE_VERSION }}-${{ matrix.arch }}-
-          CURRENT_KEY: ${{ steps.cache-libs.outputs.cache-primary-key }}
-        run: |
-          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
-            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
-            Libraries
-
-      - name: Save libraries cache.
-        if: steps.prepare-libs.outputs.save == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: Libraries
-          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
 
       - name: Build AstraGram Desktop.
         id: build-app
         run: |
           set -euo pipefail
           ccache --zero-stats
-          cd $REPO_NAME/Telegram
+          ccache_bin=$(command -v ccache)
 
-          # Xcode generator 会忽略 CMAKE_*_COMPILER_LAUNCHER，必须经 Xcode attribute 注入 wrapper。
-          # 多架构时 AUTOMOC 跳过 moc_predefs；单架构会生成，其 -dM -E 命令不含平台标志，
-          # clang 回退读取 xcodebuild 脚本阶段导出的多个 *_DEPLOYMENT_TARGET 环境变量并报冲突。
-          # 该命令是 CMake 生成物无法注入标志，直接关闭 predefs 生成。
-          export CCACHE_SLOPPINESS=pch_defines,time_macros
-          # Clang PCH 必须关闭时间戳校验，才能让 ccache 复用使用 PCH 的编译结果。
+          rust_cmake_args=()
+          rust_lib="$PWD/.builder-ci/rust-cache/libtwidget_helper_ffi.a"
+          if [ -f "$rust_lib" ]; then
+            echo "Using cached libtwidget_helper_ffi.a"
+            rust_cmake_args=(-D "ASTRAGRAM_PREBUILT_WIDGET_HELPER_RUST=$rust_lib")
+          fi
+
+          cd "$REPO_NAME/Telegram"
+          # 改用 Ninja Multi-Config + 原生 COMPILER_LAUNCHER，跳过 Xcode 工程生成与串行调度开销。
           ./configure.sh \
+            -G "Ninja Multi-Config" \
             -D CMAKE_CONFIGURATION_TYPES=Release \
             -D CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_arch }} \
             -D CMAKE_AUTOMOC_COMPILER_PREDEFINES=OFF \
+            -D "CMAKE_C_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_CXX_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_OBJC_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_OBJCXX_COMPILER_LAUNCHER=$ccache_bin" \
             -D 'CMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp' \
             -D 'CMAKE_OBJCXX_FLAGS=-Xclang -fno-pch-timestamp' \
-            -D "CMAKE_XCODE_ATTRIBUTE_CC=$RUNNER_TEMP/ccache-bin/clang" \
-            -D "CMAKE_XCODE_ATTRIBUTE_CXX=$RUNNER_TEMP/ccache-bin/clang++" \
-            -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
-            -D CMAKE_XCODE_ATTRIBUTE_GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
             -D TDESKTOP_API_ID=2040 \
             -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
             -D ASTRAGRAM_BUILD_PACKER=ON \
-            -D AYUGRAM_BUILD_PACKER=ON
+            -D AYUGRAM_BUILD_PACKER=ON \
+            ${rust_cmake_args[@]+"${rust_cmake_args[@]}"}
 
           cmake --build ../out --config Release --parallel
+
+      - name: Stage prebuilt Rust widget helper for caching.
+        id: stage-rust
+        if: ${{ !cancelled() && steps.cache-rust.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          built="$REPO_NAME/out/widget_helper_rust/libtwidget_helper_ffi.a"
+          if [ -f "$built" ]; then
+            mkdir -p .builder-ci/rust-cache
+            cp -f "$built" .builder-ci/rust-cache/libtwidget_helper_ffi.a
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare Rust cache update.
+        id: prepare-rust
+        if: ${{ !cancelled() && steps.stage-rust.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.RUST_CACHE_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-rust.outputs.cache-primary-key }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix macOS-libs-v4- \
+            --protect-prefix macos-ccache-v2- \
+            --protect-prefix macos-submodules-v1- \
+            --protect-prefix macos-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/rust-cache
+
+      - name: Save prebuilt Rust widget helper cache.
+        if: ${{ !cancelled() && steps.prepare-rust.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ steps.cache-rust.outputs.cache-primary-key }}
+
+      - name: Count ccache stats and prune stale objects.
+        id: ccache-stats
+        if: ${{ !cancelled() && steps.build-app.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          ccache --show-stats
+          hits=$(ccache --print-stats | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
+          misses=$(ccache --print-stats | sed -n 's/^cache_miss\t//p' | head -1)
+          case "$misses" in (*[!0-9]*|'') misses=0;; esac
+          ccache --evict-older-than=14d --cleanup
+          echo "hits=$hits" >> "$GITHUB_OUTPUT"
+          echo "misses=$misses" >> "$GITHUB_OUTPUT"
+          {
+            echo "### macOS ${{ matrix.arch }} Build Metrics"
+            echo "- Deps source: \`${{ steps.release-libs.outputs.hit }}\` (\`${{ steps.libs-keys.outputs.tag }}\`)"
+            echo "- Submodules: \`${{ steps.populate-submodules.outputs.source }}\`"
+            echo "- Rust widget helper: \`${{ steps.cache-rust.outputs.cache-hit == 'true' && 'cache-hit' || 'rebuilt' }}\`"
+            echo "- ccache: **${hits} hits / ${misses} misses**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare compiler cache update.
+        id: prepare-ccache
+        if: >-
+          !cancelled() &&
+          steps.ccache-stats.outcome == 'success' &&
+          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || steps.cache-ccache.outputs.cache-matched-key == '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.CCACHE_KEY_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-ccache.outputs.cache-primary-key }}
+          DEPS_ON_RELEASE: ${{ steps.release-libs.outputs.hit == 'exact' || steps.publish-libs.outputs.published == 'true' }}
+        run: |
+          retire_args=(--retire-prefix "$LEGACY_CCACHE_PREFIX")
+          if [ "$DEPS_ON_RELEASE" = "true" ]; then
+            retire_args+=(--retire-prefix "$LEGACY_LIBS_PREFIX")
+          fi
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix macOS-libs-v4- \
+            --protect-prefix macos-ccache-v2- \
+            --protect-prefix macos-submodules-v1- \
+            --protect-prefix macos-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            "${retire_args[@]}" \
+            "$CCACHE_DIR"
+
+      - name: Save ccache.
+        if: ${{ !cancelled() && steps.prepare-ccache.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
 
       - name: Check architecture release output.
         run: |
@@ -282,7 +497,7 @@ jobs:
       - name: Strip debug symbols.
         run: |
           set -euo pipefail
-          cd $REPO_NAME/out/Release
+          cd "$REPO_NAME/out/Release"
           bin=AstraGram.app/Contents/MacOS/AstraGram
           before=$(stat -f %z "$bin")
           strip -x -S "$bin"
@@ -294,32 +509,6 @@ jobs:
             echo "bundle still above the 1 GiB limit of the update format"
             exit 1
           fi
-
-      - name: Show app ccache stats.
-        if: always() && steps.build-app.outcome != 'skipped'
-        run: ccache --show-stats --verbose || true
-
-      - name: Enforce compiler cache budget.
-        run: ccache --cleanup
-
-      - name: Prepare compiler cache update.
-        id: prepare-ccache
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ${{ runner.OS }}-ccache-v1-${{ matrix.arch }}-
-          CURRENT_KEY: ${{ steps.cache-ccache.outputs.cache-primary-key }}
-        run: |
-          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
-            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
-            "$CCACHE_DIR"
-
-      - name: Save ccache.
-        if: steps.prepare-ccache.outputs.save == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
 
       - name: Ad-hoc sign application bundle.
         run: |
@@ -335,9 +524,9 @@ jobs:
       - name: Package release output.
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^AppVersionStrSmall //p' $REPO_NAME/Telegram/build/version)
+          version=$(sed -n 's/^AppVersionStrSmall //p' "$REPO_NAME/Telegram/build/version")
           test -n "$version"
-          cd $REPO_NAME/out/Release
+          cd "$REPO_NAME/out/Release"
           zip -r "AstraGram-v${version}-macos-${{ matrix.arch }}.zip" AstraGram.app
           test ! -f Updater || zip "AstraGram-v${version}-macos-${{ matrix.arch }}.zip" Updater
 

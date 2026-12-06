@@ -29,7 +29,7 @@ class StandaloneSourceTests(unittest.TestCase):
                 "git": 'test "$*" = "rev-parse HEAD" || exit 2\nprintf "%s\\n" "$TEST_HEAD"\n',
                 "gh": (
                     'test "$1" = "api" || exit 2\n'
-                    'test "$2" = "repos/Kindness-Kismet/AstraGram-Desktop/compare/${SOURCE_SHA}...main" || exit 2\n'
+                    'test "$2" = "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" || exit 2\n'
                     'test "$3" = "--jq" && test "$4" = ".status" || exit 2\n'
                     'printf "%s\\n" "$TEST_COMPARE_STATUS"\n'
                     'exit "$TEST_API_EXIT"\n'
