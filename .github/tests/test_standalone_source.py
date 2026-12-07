@@ -78,6 +78,10 @@ class StandaloneSourceTests(unittest.TestCase):
     def test_rejects_api_failure_even_with_valid_output(self):
         self.assertNotEqual(self.run_validation(TEST_API_EXIT="1").returncode, 0)
 
+    def test_accepts_org_app_bot_dispatcher(self):
+        result = self.run_validation(GITHUB_ACTOR="astragram-release-dispatcher[bot]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_rejects_other_dispatchers(self):
         self.assertNotEqual(self.run_validation(GITHUB_ACTOR="someone").returncode, 0)
 
