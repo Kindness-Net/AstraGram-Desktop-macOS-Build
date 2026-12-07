@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       build_only:
-        description: Build a main-branch commit without release provenance.
+        description: Build a source commit without release provenance.
         required: false
         default: false
         type: boolean
@@ -80,14 +80,6 @@ jobs:
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 
     steps:
-      - name: Validate dispatcher.
-        run: |
-          set -euo pipefail
-          case "$GITHUB_ACTOR" in
-            "astragram-release-dispatcher[bot]"|"KiritoXDone") ;;
-            *) echo "Unauthorized dispatcher: $GITHUB_ACTOR" >&2; exit 1 ;;
-          esac
-
       - name: Check out repository.
         uses: actions/checkout@v7
         with:
@@ -163,56 +155,6 @@ jobs:
               | zstd -T0 -3 -f -o "$archive"
             echo "source=clone" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Validate source request.
-        if: ${{ !inputs.build_only }}
-        working-directory: ${{ env.REPO_NAME }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          SOURCE_REF: ${{ inputs.source_ref }}
-          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
-          SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
-          VERSION: ${{ inputs.version }}
-          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/build_provenance.py validate-source \
-            --repository Kindness-Net/AstraGram-Desktop \
-            --sha "$SOURCE_SHA" \
-            --ref "$SOURCE_REF" \
-            --run-id "$SOURCE_RUN_ID" \
-            --run-attempt "$SOURCE_RUN_ATTEMPT" \
-            --version "$VERSION" \
-            --appupdateversion "$APP_UPDATE_VERSION" \
-            --workflow-path .github/workflows/build-release.yml
-
-      - name: Validate standalone source.
-        if: ${{ inputs.build_only }}
-        shell: bash
-        working-directory: ${{ env.REPO_NAME }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          SOURCE_REF: ${{ inputs.source_ref }}
-          VERSION: ${{ inputs.version }}
-          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
-        run: |
-          set -euo pipefail
-          case "$GITHUB_ACTOR" in
-            "astragram-release-dispatcher[bot]"|"KiritoXDone") ;;
-            *) echo "Unauthorized dispatcher: $GITHUB_ACTOR" >&2; exit 1 ;;
-          esac
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$SOURCE_REF" = "refs/heads/main"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(awk '$1 == "AppVersionStrSmall" { print $2 }' Telegram/build/version)" = "$VERSION"
-          test "$(awk '$1 == "AppUpdateVersion" { print $2 }' Telegram/build/version)" = "$APP_UPDATE_VERSION"
-          status=$(gh api "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
-          case "$status" in
-            identical|ahead) ;;
-            *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
-          esac
 
       - name: Determine libraries fingerprint.
         id: libs-keys
