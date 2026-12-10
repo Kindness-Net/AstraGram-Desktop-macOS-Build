@@ -26,11 +26,11 @@ on:
         required: false
         type: string
       version:
-        description: Display version from the source commit.
+        description: Requested release display version.
         required: true
         type: string
       appupdateversion:
-        description: Update version from the source commit.
+        description: Requested release update code.
         required: true
         type: string
 
@@ -89,6 +89,13 @@ jobs:
           fetch-depth: 1
           path: ${{ env.REPO_NAME }}
           persist-credentials: false
+
+      - name: Apply Beta release version.
+        if: ${{ !inputs.build_only && endsWith(inputs.version, '-beta') }}
+        working-directory: ${{ env.REPO_NAME }}
+        env:
+          BETA_VERSION: ${{ inputs.version }}
+        run: python3 scripts/build_support/version.py "$BETA_VERSION"
 
       - name: Check out cache maintenance scripts.
         uses: actions/checkout@v7
