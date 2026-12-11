@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 def _load(name):
@@ -34,6 +35,51 @@ class ReleaseDepsTests(unittest.TestCase):
             total = release_deps.reassemble_stream(staging, out)
             self.assertEqual(total, len(payload))
             self.assertEqual(out.getvalue(), payload)
+
+    def test_probe_release_matches_complete_release_newest_first(self):
+        releases = [
+            {
+                "tag_name": "deps-macos-universal-v6-oldxcode-bf756767985fbee0",
+                "created_at": "2026-12-09T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+            {
+                "tag_name": "deps-macos-universal-v6-newxcode-bf756767985fbee0",
+                "created_at": "2026-12-11T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+            {
+                "tag_name": "deps-macos-universal-v6-incomplete-bf756767985fbee0",
+                "created_at": "2026-12-12T00:00:00Z",
+                "assets": [{"name": "bundle.part-000"}],
+            },
+            {
+                "tag_name": "deps-macos-arm64-v5-18730ed2ae28-bf756767985fbee0",
+                "created_at": "2026-12-12T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+        ]
+        with patch.object(release_deps, "_list_releases", return_value=releases):
+            matched = release_deps.probe_release(
+                "Kindness-Net/Test",
+                "deps-macos-universal-v6-",
+                "-bf756767985fbee0",
+            )
+            missing = release_deps.probe_release(
+                "Kindness-Net/Test",
+                "deps-macos-universal-v6-",
+                "-0000000000000000",
+            )
+        self.assertEqual(matched, "deps-macos-universal-v6-newxcode-bf756767985fbee0")
+        self.assertIsNone(missing)
+
+    def test_workflow_preserves_universal_libraries_for_incremental_rebuilds(self):
+        workflow = (
+            Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("DEPS_RELEASE_PREFIX: deps-macos-universal-v6-", workflow)
+        self.assertNotIn("trim_macos_libraries.sh Libraries \"", workflow)
+        self.assertIn("trim_macos_libraries.sh Libraries\n", workflow)
 
     def test_quota_eviction_retires_legacy_and_protects_hot_prefixes(self):
         caches = [

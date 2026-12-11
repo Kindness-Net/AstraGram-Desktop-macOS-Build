@@ -98,6 +98,24 @@ def find_matching_release(
     return "fallback", candidates[0]
 
 
+def probe_release(repo: str, prefix: str, suffix: str) -> str | None:
+    if not prefix or not suffix:
+        return None
+    candidates = []
+    for release in _list_releases(repo):
+        name = release.get("tag_name", "")
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        assets = {a["name"] for a in release.get("assets", [])}
+        if MANIFEST_NAME not in assets:
+            continue
+        candidates.append(release)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+    return candidates[0]["tag_name"]
+
+
 def _run_gh_retry(args: list[str], *, attempts: int = 3) -> subprocess.CompletedProcess[str]:
     last_error = None
     for attempt in range(1, attempts + 1):
@@ -296,6 +314,11 @@ def main() -> int:
     dl.add_argument("--output-dir", type=Path, required=True)
     dl.add_argument("--fallback-prefix", default="")
 
+    pr = sub.add_parser("probe")
+    pr.add_argument("--repo", required=True)
+    pr.add_argument("--prefix", required=True)
+    pr.add_argument("--input-hash", required=True)
+
     ul = sub.add_parser("upload")
     ul.add_argument("--repo", required=True)
     ul.add_argument("--tag", required=True)
@@ -322,6 +345,20 @@ def main() -> int:
                 hit, matched = "miss", ""
             print(f"Release dependency lookup: hit={hit} tag={matched or 'none'}", file=sys.stderr)
             _write_outputs({"hit": hit, "matched_tag": matched})
+            return 0
+        if args.command == "probe":
+            try:
+                matched = probe_release(
+                    repo=args.repo,
+                    prefix=args.prefix,
+                    suffix=f"-{args.input_hash}",
+                )
+            except Exception as error:
+                print(f"::warning::Release dependency probe failed: {error}", file=sys.stderr)
+                matched = None
+            found = "true" if matched else "false"
+            print(f"Release dependency probe: found={found} tag={matched or 'none'}", file=sys.stderr)
+            _write_outputs({"found": found, "matched_tag": matched or ""})
             return 0
         if args.command == "upload":
             upload_bundle(

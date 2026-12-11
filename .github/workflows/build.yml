@@ -43,9 +43,200 @@ concurrency:
   group: ${{ github.workflow }}-${{ inputs.source_ref }}-${{ inputs.build_only && 'build-only' || 'release' }}
   cancel-in-progress: true
 
+env:
+  REPO_NAME: 'AyuGramDesktop-Plus'
+  PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
+  # 依赖归档保持 universal（x86_64 + arm64），避免增量 prepare.py 跳过未变库后跨架构链接失败。
+  DEPS_RELEASE_PREFIX: deps-macos-universal-v6-
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  HOMEBREW_NO_INSTALL_UPGRADE: '1'
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+
 jobs:
+  check-deps:
+    name: Check macOS dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      input_hash: ${{ steps.fingerprint.outputs.input_hash }}
+      has_release: ${{ steps.probe.outputs.found }}
+
+    steps:
+      - name: Check out dependency recipes.
+        uses: actions/checkout@v7
+        with:
+          repository: Kindness-Net/AstraGram-Desktop
+          ref: ${{ inputs.source_sha }}
+          submodules: false
+          fetch-depth: 1
+          path: ${{ env.REPO_NAME }}
+          sparse-checkout: |
+            Telegram/build
+            .github/scripts
+          persist-credentials: false
+
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Compute dependency recipe hash.
+        id: fingerprint
+        env:
+          INPUT_HASH: ${{ hashFiles(format('{0}/{1}', env.REPO_NAME, env.PREPARE_PATH), format('{0}/Telegram/build/qt_version.py', env.REPO_NAME), format('{0}/Telegram/build/prepare/patches/*.patch', env.REPO_NAME), format('{0}/.github/scripts/trim_macos_libraries.sh', env.REPO_NAME)) }}
+        run: |
+          set -euo pipefail
+          test -n "$INPUT_HASH"
+          echo "input_hash=${INPUT_HASH:0:16}" >> "$GITHUB_OUTPUT"
+
+      - name: Probe universal libraries Release.
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py probe \
+            --repo "$GITHUB_REPOSITORY" \
+            --prefix "$DEPS_RELEASE_PREFIX" \
+            --input-hash "${{ steps.fingerprint.outputs.input_hash }}"
+
+  prepare-deps:
+    name: Prepare universal dependencies
+    needs: check-deps
+    if: needs.check-deps.outputs.has_release != 'true'
+    runs-on: macos-26
+    timeout-minutes: 359
+
+    steps:
+      - name: Check out dependency recipes.
+        uses: actions/checkout@v7
+        with:
+          repository: Kindness-Net/AstraGram-Desktop
+          ref: ${{ inputs.source_sha }}
+          submodules: false
+          fetch-depth: 1
+          path: ${{ env.REPO_NAME }}
+          sparse-checkout: |
+            Telegram/build
+            .github/scripts
+          persist-credentials: false
+
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: First set up.
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+          formulae=()
+          command -v ninja >/dev/null || formulae+=(ninja)
+          command -v zstd >/dev/null || formulae+=(zstd)
+          command -v pkg-config >/dev/null || formulae+=(pkg-config)
+          if ! command -v automake >/dev/null || ! command -v autoreconf >/dev/null; then
+            formulae+=(automake)
+          fi
+          command -v glibtoolize >/dev/null || formulae+=(libtool)
+          command -v meson >/dev/null || formulae+=(meson)
+          command -v nasm >/dev/null || formulae+=(nasm)
+          command -v wget >/dev/null || formulae+=(wget)
+          if ((${#formulae[@]})); then
+            brew install "${formulae[@]}"
+          fi
+
+          # Spotlight 索引会拖慢磁盘读写，先关闭。
+          sudo mdutil -a -i off
+
+          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
+          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
+
+      - name: Determine libraries fingerprint.
+        id: libs-keys
+        run: |
+          set -euo pipefail
+          xcode_short="${XCODE_CACHE_KEY:0:12}"
+          echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
+          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${{ needs.check-deps.outputs.input_hash }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download libraries from GitHub Releases.
+        id: release-libs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --fallback-prefix "${{ steps.libs-keys.outputs.fallback_prefix }}" \
+            --output-dir "$RUNNER_TEMP/deps-release"
+
+      - name: Unpack Release libraries.
+        id: unpack-release-libs
+        if: steps.release-libs.outputs.hit != 'miss'
+        run: |
+          set -euo pipefail
+          if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
+            --input-dir "$RUNNER_TEMP/deps-release" \
+            | zstd -dc | tar -xf -; then
+            test -d Libraries
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not unpack Release libraries; rebuilding cleanly."
+            rm -rf Libraries ThirdParty
+          fi
+          rm -rf "$RUNNER_TEMP/deps-release"
+
+      # 依赖编译禁用 ccache，仅执行一次 universal 构建供双架构共享。
+      - name: Build dependencies.
+        id: build-dependencies
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        env:
+          CCACHE_DISABLE: '1'
+        run: |
+          set -euo pipefail
+          ./$REPO_NAME/Telegram/build/prepare/mac.sh silent
+
+      - name: Trim and publish libraries Release.
+        id: publish-libs
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries
+          archive="$RUNNER_TEMP/macos-deps-universal.tar.zst"
+          bundle_dirs=(Libraries)
+          if [ -d ThirdParty ]; then
+            bundle_dirs+=(ThirdParty)
+          fi
+          tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
+          size=$(stat -f %z "$archive")
+          echo "Trimmed universal macOS dependency archive: ${size} bytes"
+          python3 .builder-ci/.github/scripts/release_deps.py upload \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --prefix "$DEPS_RELEASE_PREFIX" \
+            --input-file "$archive" \
+            --keep 2
+          rm -f "$archive"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
   macos:
     name: MacOS ${{ matrix.arch }}
+    needs: [check-deps, prepare-deps]
+    if: ${{ !cancelled() && needs.check-deps.result == 'success' && (needs.prepare-deps.result == 'success' || needs.prepare-deps.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 359
     strategy:
@@ -60,9 +251,6 @@ jobs:
             updater: td-update-mac-arm-
 
     env:
-      REPO_NAME: 'AyuGramDesktop-Plus'
-      PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
-      DEPS_RELEASE_PREFIX: deps-macos-${{ matrix.arch }}-v5-
       LEGACY_LIBS_PREFIX: macOS-libs-v4-${{ matrix.arch }}-
       LEGACY_CCACHE_PREFIX: macOS-ccache-v1-${{ matrix.arch }}-
       SUBMODULES_PREFIX: macos-submodules-v1-
@@ -74,10 +262,6 @@ jobs:
       CCACHE_LIMIT_MULTIPLE: '0.90'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       CCACHE_DIR: ${{ github.workspace }}/.ayugram-ccache
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
-      HOMEBREW_NO_INSTALL_UPGRADE: '1'
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 
     steps:
       - name: Check out repository.
@@ -165,13 +349,11 @@ jobs:
 
       - name: Determine libraries fingerprint.
         id: libs-keys
-        env:
-          INPUT_HASH: ${{ hashFiles(format('{0}/{1}', env.REPO_NAME, env.PREPARE_PATH), format('{0}/Telegram/build/qt_version.py', env.REPO_NAME), format('{0}/Telegram/build/prepare/patches/*.patch', env.REPO_NAME), format('{0}/.github/scripts/trim_macos_libraries.sh', env.REPO_NAME)) }}
         run: |
           set -euo pipefail
           xcode_short="${XCODE_CACHE_KEY:0:12}"
           echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
-          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${INPUT_HASH:0:16}" >> "$GITHUB_OUTPUT"
+          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${{ needs.check-deps.outputs.input_hash }}" >> "$GITHUB_OUTPUT"
 
       - name: Download libraries from GitHub Releases.
         id: release-libs
@@ -201,18 +383,6 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/deps-release"
 
-      # 首次迁移：若 Release 尚未建立，回退读取旧 Actions Cache 避免从零重编。
-      - name: Restore legacy libraries cache.
-        id: cache-libs-legacy
-        if: steps.unpack-release-libs.outputs.restored != 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: Libraries
-          key: ${{ env.LEGACY_LIBS_PREFIX }}${{ env.XCODE_CACHE_KEY }}-migration
-          restore-keys: |
-            ${{ env.LEGACY_LIBS_PREFIX }}${{ env.XCODE_CACHE_KEY }}-
-            ${{ env.LEGACY_LIBS_PREFIX }}
-
       - name: Install dependency build tools.
         if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
         run: |
@@ -229,34 +399,36 @@ jobs:
             brew install "${formulae[@]}"
           fi
 
-      # 依赖编译故意不经 ccache，彻底杜绝 16,000+ 依赖 .o 污染应用热缓存。
+      # Xcode 镜像升级导致兜底重编时同样禁用 ccache，仅由 arm64 上传共享 Release 避免并发冲突。
       - name: Build dependencies.
         id: build-dependencies
         if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        env:
+          CCACHE_DISABLE: '1'
         run: |
           set -euo pipefail
           ./$REPO_NAME/Telegram/build/prepare/mac.sh silent
 
       - name: Trim and publish libraries Release.
         id: publish-libs
-        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        if: (steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true') && matrix.arch == 'arm64'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries "${{ matrix.cmake_arch }}"
-          archive="$RUNNER_TEMP/macos-deps-${{ matrix.arch }}.tar.zst"
+          ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries
+          archive="$RUNNER_TEMP/macos-deps-universal.tar.zst"
           bundle_dirs=(Libraries)
           if [ -d ThirdParty ]; then
             bundle_dirs+=(ThirdParty)
           fi
           tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
           size=$(stat -f %z "$archive")
-          echo "Slimmed macOS ${{ matrix.arch }} dependency archive: ${size} bytes"
+          echo "Trimmed universal macOS dependency archive: ${size} bytes"
           python3 .builder-ci/.github/scripts/release_deps.py upload \
             --repo "$GITHUB_REPOSITORY" \
             --tag "${{ steps.libs-keys.outputs.tag }}" \
-            --prefix "${{ env.DEPS_RELEASE_PREFIX }}" \
+            --prefix "$DEPS_RELEASE_PREFIX" \
             --input-file "$archive" \
             --keep 2
           rm -f "$archive"
