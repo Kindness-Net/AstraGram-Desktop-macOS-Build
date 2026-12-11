@@ -92,7 +92,11 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$INPUT_HASH"
-          echo "input_hash=${INPUT_HASH:0:16}" >> "$GITHUB_OUTPUT"
+          # qt 阶段显式读取根 cmake 子模块中的 external/angle/qt.cmake，需纳入配方指纹。
+          cmake_rev=$(git -C "$REPO_NAME" rev-parse HEAD:cmake)
+          test -n "$cmake_rev"
+          combined=$(printf '%s:%s\n' "$INPUT_HASH" "$cmake_rev" | sha256sum | cut -d' ' -f1)
+          echo "input_hash=${combined:0:16}" >> "$GITHUB_OUTPUT"
 
       - name: Probe universal libraries Release.
         id: probe
@@ -109,11 +113,15 @@ jobs:
     name: Prepare universal dependencies
     needs: check-deps
     if: needs.check-deps.outputs.has_release != 'true'
+    concurrency:
+      # 跨分支与手动验证串行发布通用冷依赖，避免并发删除或混写同一 Release tag。
+      group: macos-universal-deps-v6
+      cancel-in-progress: false
     runs-on: macos-26
     timeout-minutes: 359
 
     steps:
-      - name: Check out dependency recipes.
+      - name: Check out repository.
         uses: actions/checkout@v7
         with:
           repository: Kindness-Net/AstraGram-Desktop
@@ -121,9 +129,6 @@ jobs:
           submodules: false
           fetch-depth: 1
           path: ${{ env.REPO_NAME }}
-          sparse-checkout: |
-            Telegram/build
-            .github/scripts
           persist-credentials: false
 
       - name: Check out cache maintenance scripts.
@@ -140,7 +145,36 @@ jobs:
         run: |
           set -euo pipefail
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          # Spotlight 索引会拖慢磁盘读写，先关闭。
+          sudo mdutil -a -i off
 
+          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
+          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
+
+      - name: Determine libraries fingerprint.
+        id: libs-keys
+        run: |
+          set -euo pipefail
+          xcode_short="${XCODE_CACHE_KEY:0:12}"
+          echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
+          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${{ needs.check-deps.outputs.input_hash }}" >> "$GITHUB_OUTPUT"
+
+      # 排队结束后先精确复查同 tag，若前序任务已完成发布则直接跳过下载与重编。
+      - name: Probe exact libraries Release.
+        id: probe-exact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py probe \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}"
+
+      - name: Install dependency build tools.
+        if: steps.probe-exact.outputs.found != 'true'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
           formulae=()
           command -v ninja >/dev/null || formulae+=(ninja)
           command -v zstd >/dev/null || formulae+=(zstd)
@@ -156,22 +190,15 @@ jobs:
             brew install "${formulae[@]}"
           fi
 
-          # Spotlight 索引会拖慢磁盘读写，先关闭。
-          sudo mdutil -a -i off
-
-          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
-          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
-
-      - name: Determine libraries fingerprint.
-        id: libs-keys
+      - name: Initialize cmake submodule for prepare.py.
+        if: steps.probe-exact.outputs.found != 'true'
         run: |
           set -euo pipefail
-          xcode_short="${XCODE_CACHE_KEY:0:12}"
-          echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
-          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${{ needs.check-deps.outputs.input_hash }}" >> "$GITHUB_OUTPUT"
+          git -C "$REPO_NAME" submodule update --init --depth 1 cmake
 
       - name: Download libraries from GitHub Releases.
         id: release-libs
+        if: steps.probe-exact.outputs.found != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -184,13 +211,12 @@ jobs:
 
       - name: Unpack Release libraries.
         id: unpack-release-libs
-        if: steps.release-libs.outputs.hit != 'miss'
+        if: steps.probe-exact.outputs.found != 'true' && steps.release-libs.outputs.hit != 'miss'
         run: |
           set -euo pipefail
           if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
             --input-dir "$RUNNER_TEMP/deps-release" \
-            | zstd -dc | tar -xf -; then
-            test -d Libraries
+            | zstd -dc | tar -xf - && test -d Libraries; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not unpack Release libraries; rebuilding cleanly."
@@ -201,7 +227,9 @@ jobs:
       # 依赖编译禁用 ccache，仅执行一次 universal 构建供双架构共享。
       - name: Build dependencies.
         id: build-dependencies
-        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        if: >-
+          steps.probe-exact.outputs.found != 'true' &&
+          (steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true')
         env:
           CCACHE_DISABLE: '1'
         run: |
@@ -210,7 +238,9 @@ jobs:
 
       - name: Trim and publish libraries Release.
         id: publish-libs
-        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        if: >-
+          steps.probe-exact.outputs.found != 'true' &&
+          (steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -224,12 +254,17 @@ jobs:
           tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
           size=$(stat -f %z "$archive")
           echo "Trimmed universal macOS dependency archive: ${size} bytes"
+          replace_args=()
+          if [ "${{ steps.release-libs.outputs.corrupt }}" = "true" ] || { [ "${{ steps.release-libs.outputs.hit }}" = "exact" ] && [ "${{ steps.unpack-release-libs.outputs.restored }}" != "true" ]; }; then
+            replace_args=(--replace)
+          fi
           python3 .builder-ci/.github/scripts/release_deps.py upload \
             --repo "$GITHUB_REPOSITORY" \
             --tag "${{ steps.libs-keys.outputs.tag }}" \
             --prefix "$DEPS_RELEASE_PREFIX" \
             --input-file "$archive" \
-            --keep 2
+            --keep 2 \
+            ${replace_args[@]+"${replace_args[@]}"}
           rm -f "$archive"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
@@ -374,8 +409,7 @@ jobs:
           set -euo pipefail
           if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
             --input-dir "$RUNNER_TEMP/deps-release" \
-            | zstd -dc | tar -xf -; then
-            test -d Libraries
+            | zstd -dc | tar -xf - && test -d Libraries; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not unpack Release libraries; falling back."
@@ -425,12 +459,17 @@ jobs:
           tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
           size=$(stat -f %z "$archive")
           echo "Trimmed universal macOS dependency archive: ${size} bytes"
+          replace_args=()
+          if [ "${{ steps.release-libs.outputs.corrupt }}" = "true" ] || { [ "${{ steps.release-libs.outputs.hit }}" = "exact" ] && [ "${{ steps.unpack-release-libs.outputs.restored }}" != "true" ]; }; then
+            replace_args=(--replace)
+          fi
           python3 .builder-ci/.github/scripts/release_deps.py upload \
             --repo "$GITHUB_REPOSITORY" \
             --tag "${{ steps.libs-keys.outputs.tag }}" \
             --prefix "$DEPS_RELEASE_PREFIX" \
             --input-file "$archive" \
-            --keep 2
+            --keep 2 \
+            ${replace_args[@]+"${replace_args[@]}"}
           rm -f "$archive"
           echo "published=true" >> "$GITHUB_OUTPUT"
 

@@ -27,6 +27,24 @@ MANIFEST_NAME = "manifest.json"
 COPY_BUFFER_BYTES = 4 * 1024 * 1024
 
 
+class CorruptBundleError(RuntimeError):
+    """Confirmed integrity failure in a downloaded dependency Release."""
+
+    def __init__(self, message: str, *, tag: str = "") -> None:
+        super().__init__(message)
+        self.tag = tag
+
+
+def _is_not_found(result: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{result.stderr}\n{result.stdout}"
+    return "HTTP 404" in combined or '"status": "404"' in combined or "Not Found" in combined
+
+
+def _is_complete_release(release: dict) -> bool:
+    assets = {a["name"] for a in release.get("assets", [])}
+    return MANIFEST_NAME in assets
+
+
 def _run_gh(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         ["gh", *args],
@@ -51,15 +69,28 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _fetch_release_by_tag(repo: str, tag: str) -> dict | None:
-    result = _run_gh(["api", f"repos/{repo}/releases/tags/{tag}"], check=False)
-    if result.returncode != 0:
-        return None
-    payload = json.loads(result.stdout)
-    assets = {a["name"]: a for a in payload.get("assets", [])}
-    if MANIFEST_NAME not in assets:
-        return None
-    return payload
+def _fetch_release_by_tag(
+    repo: str,
+    tag: str,
+    *,
+    require_manifest: bool = True,
+) -> dict | None:
+    last_error = None
+    for attempt in range(1, 4):
+        result = _run_gh(["api", f"repos/{repo}/releases/tags/{tag}"], check=False)
+        if result.returncode == 0:
+            payload = json.loads(result.stdout)
+            if require_manifest and not _is_complete_release(payload):
+                return None
+            return payload
+        if _is_not_found(result):
+            return None
+        last_error = RuntimeError(
+            f"gh api repos/{repo}/releases/tags/{tag} failed: {result.stderr.strip()}"
+        )
+        if attempt < 3:
+            time.sleep(attempt * 5)
+    raise last_error
 
 
 def _list_releases(repo: str) -> list[dict]:
@@ -88,8 +119,7 @@ def find_matching_release(
         name = release.get("tag_name", "")
         if not name.startswith(fallback_prefix):
             continue
-        assets = {a["name"] for a in release.get("assets", [])}
-        if MANIFEST_NAME not in assets:
+        if not _is_complete_release(release):
             continue
         candidates.append(release)
     if not candidates:
@@ -106,8 +136,7 @@ def probe_release(repo: str, prefix: str, suffix: str) -> str | None:
         name = release.get("tag_name", "")
         if not (name.startswith(prefix) and name.endswith(suffix)):
             continue
-        assets = {a["name"] for a in release.get("assets", [])}
-        if MANIFEST_NAME not in assets:
+        if not _is_complete_release(release):
             continue
         candidates.append(release)
     if not candidates:
@@ -156,23 +185,47 @@ def download_bundle(
     if release is None:
         return "miss", ""
     matched_tag = release["tag_name"]
+    assets_by_name = {a["name"]: a for a in release.get("assets", [])}
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = _download_asset(repo, matched_tag, MANIFEST_NAME, output_dir)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise CorruptBundleError(
+            f"Invalid manifest JSON for {matched_tag}: {error}",
+            tag=matched_tag,
+        ) from error
     chunks = manifest.get("chunks", [])
     if not chunks:
-        return "miss", ""
+        raise CorruptBundleError(f"Manifest has no chunks for {matched_tag}", tag=matched_tag)
+    for entry in chunks:
+        asset = assets_by_name.get(entry["name"])
+        if asset is None:
+            raise CorruptBundleError(
+                f"Missing chunk asset {entry['name']} in {matched_tag}",
+                tag=matched_tag,
+            )
+        if "size" in asset and asset["size"] != entry["size"]:
+            raise CorruptBundleError(
+                f"Asset size mismatch for {entry['name']} in {matched_tag}: "
+                f"expected {entry['size']}, got {asset['size']}",
+                tag=matched_tag,
+            )
 
     def fetch_and_verify(entry: dict) -> None:
         part = _download_asset(repo, matched_tag, entry["name"], output_dir)
         actual_size = part.stat().st_size
         if actual_size != entry["size"]:
-            raise RuntimeError(
-                f"Chunk size mismatch for {entry['name']}: expected {entry['size']}, got {actual_size}"
+            raise CorruptBundleError(
+                f"Chunk size mismatch for {entry['name']}: expected {entry['size']}, got {actual_size}",
+                tag=matched_tag,
             )
         actual_sha = _sha256_file(part)
         if actual_sha != entry["sha256"]:
-            raise RuntimeError(f"Chunk SHA-256 mismatch for {entry['name']}")
+            raise CorruptBundleError(
+                f"Chunk SHA-256 mismatch for {entry['name']}",
+                tag=matched_tag,
+            )
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(chunks)))) as pool:
         list(pool.map(fetch_and_verify, chunks))
@@ -219,19 +272,28 @@ def prune_old_releases(repo: str, prefix: str, keep_tag: str, keep: int) -> list
         return []
     family = [r for r in _list_releases(repo) if r.get("tag_name", "").startswith(prefix)]
     family.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-    kept = []
+    kept_others = 0
     removed = []
     for release in family:
         name = release["tag_name"]
         if name == keep_tag:
-            kept.append(name)
             continue
-        if len(kept) < keep - 1:
-            kept.append(name)
+        if _is_complete_release(release) and kept_others < keep - 1:
+            kept_others += 1
             continue
         print(f"Pruning old dependency release {name}", file=sys.stderr, flush=True)
-        _run_gh(["release", "delete", name, "--repo", repo, "--yes", "--cleanup-tag"], check=False)
-        removed.append(name)
+        result = _run_gh(
+            ["release", "delete", name, "--repo", repo, "--yes", "--cleanup-tag"],
+            check=False,
+        )
+        if result.returncode == 0:
+            removed.append(name)
+        else:
+            print(
+                f"::warning::Failed to prune dependency release {name}: {result.stderr.strip()}",
+                file=sys.stderr,
+                flush=True,
+            )
     return removed
 
 
@@ -243,9 +305,11 @@ def upload_bundle(
     input_file: Path,
     keep: int = 2,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+    replace: bool = False,
 ) -> dict:
-    # 已存在完整同 tag 资产时直接复用，避免并发覆盖。
-    if _fetch_release_by_tag(repo, tag) is not None:
+    # 确认远端状态：非 404 错误直接抛出，已存在完整同 tag 资产时除非显式要求修复否则跳过。
+    existing = _fetch_release_by_tag(repo, tag, require_manifest=False)
+    if existing is not None and _is_complete_release(existing) and not replace:
         print(f"Dependency release {tag} already exists; skipping upload.", file=sys.stderr, flush=True)
         return {"skipped": True, "tag": tag}
 
@@ -256,8 +320,9 @@ def upload_bundle(
         manifest_path = staging / MANIFEST_NAME
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-        # 清理可能残留的半成品 Release，再上传全部分片，最后上传 manifest 作为提交标记。
-        _run_gh(["release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"], check=False)
+        # 仅在确认存在半成品或显式替换损坏 Release 时才先删除，再上传全部分片并以 manifest 提交。
+        if existing is not None:
+            _run_gh(["release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"], check=True)
         _run_gh([
             "release", "create", tag,
             "--repo", repo,
@@ -316,8 +381,9 @@ def main() -> int:
 
     pr = sub.add_parser("probe")
     pr.add_argument("--repo", required=True)
-    pr.add_argument("--prefix", required=True)
-    pr.add_argument("--input-hash", required=True)
+    pr.add_argument("--tag", default="")
+    pr.add_argument("--prefix", default="")
+    pr.add_argument("--input-hash", default="")
 
     ul = sub.add_parser("upload")
     ul.add_argument("--repo", required=True)
@@ -325,6 +391,7 @@ def main() -> int:
     ul.add_argument("--prefix", required=True)
     ul.add_argument("--input-file", type=Path, required=True)
     ul.add_argument("--keep", type=int, default=2)
+    ul.add_argument("--replace", action="store_true")
 
     rs = sub.add_parser("reassemble")
     rs.add_argument("--input-dir", type=Path, required=True)
@@ -332,6 +399,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "download":
+            corrupt = "false"
             try:
                 hit, matched = download_bundle(
                     repo=args.repo,
@@ -339,20 +407,32 @@ def main() -> int:
                     output_dir=args.output_dir,
                     fallback_prefix=args.fallback_prefix,
                 )
+            except CorruptBundleError as error:
+                print(f"::warning::Release dependency bundle is corrupt: {error}", file=sys.stderr)
+                shutil.rmtree(args.output_dir, ignore_errors=True)
+                hit, matched = "miss", ""
+                corrupt = "true" if error.tag == args.tag else "false"
             except Exception as error:
                 print(f"::warning::Release dependency download failed: {error}", file=sys.stderr)
                 shutil.rmtree(args.output_dir, ignore_errors=True)
                 hit, matched = "miss", ""
-            print(f"Release dependency lookup: hit={hit} tag={matched or 'none'}", file=sys.stderr)
-            _write_outputs({"hit": hit, "matched_tag": matched})
+            print(
+                f"Release dependency lookup: hit={hit} tag={matched or 'none'} corrupt={corrupt}",
+                file=sys.stderr,
+            )
+            _write_outputs({"hit": hit, "matched_tag": matched, "corrupt": corrupt})
             return 0
         if args.command == "probe":
             try:
-                matched = probe_release(
-                    repo=args.repo,
-                    prefix=args.prefix,
-                    suffix=f"-{args.input_hash}",
-                )
+                if args.tag:
+                    exact = _fetch_release_by_tag(args.repo, args.tag)
+                    matched = exact["tag_name"] if exact is not None else None
+                else:
+                    matched = probe_release(
+                        repo=args.repo,
+                        prefix=args.prefix,
+                        suffix=f"-{args.input_hash}" if args.input_hash else "",
+                    )
             except Exception as error:
                 print(f"::warning::Release dependency probe failed: {error}", file=sys.stderr)
                 matched = None
@@ -367,6 +447,7 @@ def main() -> int:
                 prefix=args.prefix,
                 input_file=args.input_file,
                 keep=args.keep,
+                replace=args.replace,
             )
             return 0
         if sys.platform == "win32":

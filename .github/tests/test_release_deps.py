@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,6 +74,109 @@ class ReleaseDepsTests(unittest.TestCase):
         self.assertEqual(matched, "deps-macos-universal-v6-newxcode-bf756767985fbee0")
         self.assertIsNone(missing)
 
+    def test_prune_old_releases_keeps_current_plus_previous_complete(self):
+        releases = [
+            {
+                "tag_name": "deps-macos-universal-v6-x-new",
+                "created_at": "2026-12-12T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+            {
+                "tag_name": "deps-macos-universal-v6-x-partial",
+                "created_at": "2026-12-11T12:00:00Z",
+                "assets": [{"name": "bundle.part-000"}],
+            },
+            {
+                "tag_name": "deps-macos-universal-v6-x-prev",
+                "created_at": "2026-12-11T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+            {
+                "tag_name": "deps-macos-universal-v6-x-older",
+                "created_at": "2026-12-10T00:00:00Z",
+                "assets": [{"name": "manifest.json"}],
+            },
+        ]
+        deleted = []
+
+        def fake_gh(args, *, check=True):
+            deleted.append(args[2])
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (
+            patch.object(release_deps, "_list_releases", return_value=releases),
+            patch.object(release_deps, "_run_gh", side_effect=fake_gh),
+        ):
+            removed = release_deps.prune_old_releases(
+                "Kindness-Net/Test",
+                "deps-macos-universal-v6-",
+                keep_tag="deps-macos-universal-v6-x-new",
+                keep=2,
+            )
+        self.assertEqual(
+            removed,
+            ["deps-macos-universal-v6-x-partial", "deps-macos-universal-v6-x-older"],
+        )
+        self.assertEqual(deleted, removed)
+
+    def test_fetch_release_distinguishes_404_from_transient_error(self):
+        not_found = subprocess.CompletedProcess(
+            ["gh"], 1, "", "gh: Not Found (HTTP 404)"
+        )
+        server_error = subprocess.CompletedProcess(
+            ["gh"], 1, "", "gh: Bad Gateway (HTTP 502)"
+        )
+        with patch.object(release_deps, "_run_gh", return_value=not_found):
+            self.assertIsNone(
+                release_deps._fetch_release_by_tag("Kindness-Net/Test", "missing")
+            )
+        with (
+            patch.object(release_deps, "_run_gh", return_value=server_error),
+            patch.object(release_deps.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+                release_deps._fetch_release_by_tag("Kindness-Net/Test", "flaky")
+
+    def test_upload_replaces_existing_complete_release_only_when_requested(self):
+        existing = {
+            "tag_name": "deps-macos-universal-v6-x-abc",
+            "assets": [{"name": "manifest.json"}],
+        }
+        calls = []
+
+        def fake_gh(args, *, check=True):
+            calls.append(args[:3])
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "deps.tar.zst"
+            archive.write_bytes(b"payload")
+            with (
+                patch.object(release_deps, "_fetch_release_by_tag", return_value=existing),
+                patch.object(release_deps, "_run_gh", side_effect=fake_gh),
+                patch.object(release_deps, "_run_gh_retry", side_effect=fake_gh),
+                patch.object(release_deps, "prune_old_releases", return_value=[]),
+            ):
+                skipped = release_deps.upload_bundle(
+                    repo="Kindness-Net/Test",
+                    tag="deps-macos-universal-v6-x-abc",
+                    prefix="deps-macos-universal-v6-",
+                    input_file=archive,
+                )
+                self.assertTrue(skipped["skipped"])
+                self.assertEqual(calls, [])
+
+                replaced = release_deps.upload_bundle(
+                    repo="Kindness-Net/Test",
+                    tag="deps-macos-universal-v6-x-abc",
+                    prefix="deps-macos-universal-v6-",
+                    input_file=archive,
+                    replace=True,
+                )
+                self.assertEqual(replaced["tag"], "deps-macos-universal-v6-x-abc")
+                self.assertEqual(calls[0], ["release", "delete", "deps-macos-universal-v6-x-abc"])
+                self.assertEqual(calls[1], ["release", "create", "deps-macos-universal-v6-x-abc"])
+
     def test_workflow_preserves_universal_libraries_for_incremental_rebuilds(self):
         workflow = (
             Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
@@ -80,6 +184,9 @@ class ReleaseDepsTests(unittest.TestCase):
         self.assertIn("DEPS_RELEASE_PREFIX: deps-macos-universal-v6-", workflow)
         self.assertNotIn("trim_macos_libraries.sh Libraries \"", workflow)
         self.assertIn("trim_macos_libraries.sh Libraries\n", workflow)
+        self.assertIn("submodule update --init --depth 1 cmake", workflow)
+        self.assertIn("group: macos-universal-deps-v6", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
 
     def test_quota_eviction_retires_legacy_and_protects_hot_prefixes(self):
         caches = [
